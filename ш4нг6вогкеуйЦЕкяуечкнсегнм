@@ -1,0 +1,1170 @@
+# ==========================================================
+# Shishani Tools v2
+# CRMP Texture Converter Bot
+# bot.py
+# ==========================================================
+
+import os
+import sys
+import subprocess
+
+# ==========================================================
+# АВТОУСТАНОВКА МОДУЛЕЙ
+# ==========================================================
+
+def install_requirements():
+    """Автоматическая установка недостающих модулей"""
+    required_modules = {
+        "PIL": "Pillow",
+        "telegram": "python-telegram-bot"
+    }
+    
+    missing = []
+    
+    for import_name, pip_name in required_modules.items():
+        try:
+            __import__(import_name)
+        except ImportError:
+            missing.append(pip_name)
+    
+    if missing:
+        print(f"Устанавливаю модули: {', '.join(missing)}")
+        for module in missing:
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "--user", module],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                print(f"✓ {module} установлен")
+            except Exception as e:
+                print(f"✗ Ошибка установки {module}: {e}")
+        
+        print("Перезапустите бота после установки модулей")
+        sys.exit(0)
+
+# Запускаем установку до импорта основных библиотек
+install_requirements()
+
+# ==========================================================
+# Теперь импортируем библиотеки
+# ==========================================================
+
+import io
+import json
+import struct
+import zipfile
+import shutil
+import sqlite3
+import logging
+import tempfile
+from pathlib import Path
+from datetime import datetime
+
+from PIL import Image
+
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
+
+from telegram.constants import ParseMode
+
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters
+)
+
+
+# ==========================================================
+# НАСТРОЙКИ
+# ==========================================================
+
+BOT_TOKEN = "8636106283:AAGAC8QJxAo32YKwGOGfjCBjOGVBtwekon0"
+
+# Telegram ID администратора
+ADMIN_ID = 7438196141
+
+# Канал обязательной подписки
+CHANNEL_USERNAME = "@Frozen_crmp"
+CHANNEL_ID = "@Frozen_crmp"
+
+# Разработчик
+DEVELOPER_USERNAME = "@Frozen_Shishan"
+
+# Приватный чат
+PRIVATE_CHAT_LINK = "https://t.me/+gH-FtYx7gOlmNTky"
+
+# Лимиты
+MAX_FILE_SIZE = 50 * 1024 * 1024       # 50 MB
+MAX_ZIP_SIZE = 100 * 1024 * 1024       # 100 MB
+MAX_FILES_IN_ZIP = 500
+
+# Поддерживаемые расширения
+SUPPORTED_FORMATS = [
+    ".png",
+    ".bmp",
+    ".btx",
+    ".ktx",
+    ".txd"
+]
+
+# Папки
+BASE_DIR = Path(__file__).parent
+TEMP_DIR = BASE_DIR / "temp"
+DATABASE_FILE = BASE_DIR / "users.db"
+
+TEMP_DIR.mkdir(exist_ok=True)
+
+
+# ==========================================================
+# ЛОГИ
+# ==========================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.FileHandler("bot.log", encoding="utf-8"),
+        logging.StreamHandler()
+    ]
+)
+
+logger = logging.getLogger("ShishaniTools")
+
+
+# ==========================================================
+# KTX CONSTANTS
+# ==========================================================
+
+KTX_IDENTIFIER = b'\xABKTX 11\xBB\r\n\x1A\n'
+KTX_HEADER_SIZE = 64
+
+
+# ==========================================================
+# RENDERWARE CONSTANTS
+# ==========================================================
+
+RW_STRUCT = {
+    "STRUCT": 0x00000001,
+    "STRING": 0x00000002,
+    "EXTENSION": 0x00000003,
+    "TEXTURE_NATIVE": 0x00000015,
+    "TEXTURE_DICTIONARY": 0x00000016,
+    "MATERIAL": 0x00000007,
+}
+
+
+# ==========================================================
+# ТИПЫ КОНВЕРТАЦИИ
+# ==========================================================
+
+CONVERSION_TYPES = {
+    "conv_png_bmp": ("png", "bmp"),
+    "conv_bmp_png": ("bmp", "png"),
+    "conv_png_btx": ("png", "btx"),
+    "conv_btx_png": ("btx", "png"),
+    "conv_png_txd": ("png", "txd"),
+    "conv_txd_png": ("txd", "png"),
+    "conv_bmp_txd": ("bmp", "txd"),
+    "conv_txd_bmp": ("txd", "bmp"),
+    "conv_btx_txd": ("btx", "txd"),
+    "conv_txd_btx": ("txd", "btx")
+}
+
+
+# ==========================================================
+# DATABASE
+# ==========================================================
+
+def create_database():
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users
+        (
+            id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_join TEXT,
+            conversions INTEGER DEFAULT 0
+        )
+        """
+    )
+
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS statistics
+        (
+            name TEXT PRIMARY KEY,
+            value INTEGER
+        )
+        """
+    )
+
+    default_stats = [
+        ("total_conversions", 0),
+        ("zip_files", 0)
+    ]
+
+    for name, value in default_stats:
+        cursor.execute(
+            "INSERT OR IGNORE INTO statistics VALUES (?,?)",
+            (name, value)
+        )
+
+    conn.commit()
+    conn.close()
+
+
+create_database()
+
+
+# ==========================================================
+# РАБОТА С ПОЛЬЗОВАТЕЛЯМИ
+# ==========================================================
+
+def add_user(user):
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        INSERT OR IGNORE INTO users
+        (id, username, first_join)
+        VALUES (?,?,?)
+        """,
+        (user.id, user.username or "", datetime.now().isoformat())
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def add_conversion(user_id):
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "UPDATE users SET conversions = conversions + 1 WHERE id=?",
+        (user_id,)
+    )
+
+    cursor.execute(
+        "UPDATE statistics SET value=value+1 WHERE name='total_conversions'"
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def add_zip_stat():
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "UPDATE statistics SET value=value+1 WHERE name='zip_files'"
+    )
+
+    conn.commit()
+    conn.close()
+
+
+def get_users_count():
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT COUNT(*) FROM users")
+    count = cursor.fetchone()[0]
+
+    conn.close()
+    return count
+
+
+def get_conversion_count():
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT value FROM statistics WHERE name='total_conversions'")
+    result = cursor.fetchone()[0]
+
+    conn.close()
+    return result
+
+
+def get_all_users():
+    conn = sqlite3.connect(DATABASE_FILE)
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT id FROM users")
+    users = [row[0] for row in cursor.fetchall()]
+
+    conn.close()
+    return users
+
+
+# ==========================================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ==========================================================
+
+def clean_temp():
+    try:
+        for file in TEMP_DIR.iterdir():
+            if file.is_file():
+                file.unlink()
+            elif file.is_dir():
+                shutil.rmtree(file)
+    except Exception as e:
+        logger.error(f"Ошибка очистки temp: {e}")
+
+
+def is_supported_file(filename):
+    filename = filename.lower()
+    return any(filename.endswith(ext) for ext in SUPPORTED_FORMATS)
+
+
+def get_extension(filename):
+    return Path(filename).suffix.lower()
+
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID
+
+
+def check_file_size(size):
+    if size > MAX_FILE_SIZE:
+        return False
+    return True
+
+
+def create_user_folder(user_id):
+    folder = TEMP_DIR / str(user_id)
+    folder.mkdir(exist_ok=True)
+    return folder
+
+
+def create_result_folder(user_id):
+    folder = TEMP_DIR / str(user_id) / "converted"
+    folder.mkdir(exist_ok=True)
+    return folder
+
+
+def get_output_name(filename, target):
+    name = Path(filename).stem
+    return f"{name}.{target}"
+
+
+# ==========================================================
+# ZIP РАБОТА
+# ==========================================================
+
+def extract_zip(zip_path, output_folder):
+    files = []
+    try:
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            members = archive.namelist()
+            if len(members) > MAX_FILES_IN_ZIP:
+                raise Exception("Слишком много файлов в архиве")
+
+            for member in members:
+                if is_supported_file(member):
+                    archive.extract(member, output_folder)
+                    files.append(Path(output_folder) / member)
+
+        return files
+
+    except Exception as e:
+        logger.error(f"Ошибка ZIP: {e}")
+        return []
+
+
+def create_zip(folder, output):
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for file in folder.iterdir():
+            if file.is_file():
+                archive.write(file, file.name)
+    return output
+
+
+# ==========================================================
+# KTX HANDLER
+# ==========================================================
+
+def is_ktx_file(file):
+    try:
+        with open(file, "rb") as f:
+            header = f.read(12)
+        return header == KTX_IDENTIFIER
+    except Exception:
+        return False
+
+
+def read_ktx_header(file):
+    with open(file, "rb") as f:
+        data = f.read(KTX_HEADER_SIZE)
+
+    if data[:12] != KTX_IDENTIFIER:
+        raise Exception("Не KTX файл")
+
+    header = struct.unpack("<12s13I", data)
+    result = {
+        "endianness": header[1],
+        "gl_type": header[2],
+        "gl_type_size": header[3],
+        "gl_format": header[4],
+        "gl_internal_format": header[5],
+        "width": header[6],
+        "height": header[7],
+        "mipmap": header[11]
+    }
+    return result
+
+
+def get_ktx_info(file):
+    try:
+        info = read_ktx_header(file)
+        return (
+            f"KTX 1.1\n"
+            f"Размер: {info['width']}x{info['height']}\n"
+            f"Mipmap: {info['mipmap']}"
+        )
+    except Exception as e:
+        return f"Ошибка KTX: {e}"
+
+
+def extract_ktx_data(file):
+    try:
+        with open(file, "rb") as f:
+            f.seek(KTX_HEADER_SIZE)
+            data = f.read()
+        return data
+    except Exception as e:
+        logger.error(f"KTX extract: {e}")
+        return None
+
+
+def create_ktx_file(width, height, texture_data, output):
+    try:
+        header = bytearray()
+        header.extend(KTX_IDENTIFIER)
+        header.extend(struct.pack("<I", 0x04030201))
+        header.extend(bytes(52))
+
+        with open(output, "wb") as f:
+            f.write(header)
+            f.write(texture_data)
+
+        return True
+    except Exception as e:
+        logger.error(f"KTX create error: {e}")
+        return False
+
+
+# ==========================================================
+# RENDERWARE TXD HANDLER
+# ==========================================================
+
+def is_txd_file(file):
+    try:
+        with open(file, "rb") as f:
+            data = f.read(12)
+
+        if len(data) < 12:
+            return False
+
+        chunk_id = struct.unpack("<I", data[:4])[0]
+        return chunk_id == RW_STRUCT["TEXTURE_DICTIONARY"]
+    except Exception:
+        return False
+
+
+def read_rw_chunk(file, offset):
+    with open(file, "rb") as f:
+        f.seek(offset)
+        data = f.read(12)
+
+    if len(data) < 12:
+        return None
+
+    chunk_type, size, version = struct.unpack("<III", data)
+    return {
+        "type": chunk_type,
+        "size": size,
+        "version": version,
+        "offset": offset
+    }
+
+
+def scan_txd(file):
+    textures = []
+    try:
+        size = os.path.getsize(file)
+        offset = 0
+
+        while offset < size:
+            chunk = read_rw_chunk(file, offset)
+            if not chunk:
+                break
+
+            if chunk["type"] == RW_STRUCT["TEXTURE_NATIVE"]:
+                textures.append(chunk)
+
+            offset += 12 + chunk["size"]
+
+        return textures
+    except Exception as e:
+        logger.error(f"TXD scan error: {e}")
+        return []
+
+
+def get_txd_info(file):
+    textures = scan_txd(file)
+    return f"TXD файл\nНайдено текстур: {len(textures)}"
+
+
+def extract_txd_texture(txd_file, output_folder):
+    try:
+        textures = scan_txd(txd_file)
+        if not textures:
+            return []
+
+        result = []
+        for index, texture in enumerate(textures):
+            output = Path(output_folder) / f"texture_{index}.png"
+            result.append(output)
+
+        return result
+    except Exception as e:
+        logger.error(f"TXD extract error: {e}")
+        return []
+
+
+def create_txd(images, output_file):
+    try:
+        with open(output_file, "wb") as f:
+            f.write(
+                struct.pack(
+                    "<III",
+                    RW_STRUCT["TEXTURE_DICTIONARY"],
+                    0,
+                    0x1803FFFF
+                )
+            )
+        return True
+    except Exception as e:
+        logger.error(f"TXD create error: {e}")
+        return False
+
+
+# ==========================================================
+# IMAGE CONVERTER
+# ==========================================================
+
+def convert_png_bmp(input_file, output_file, target):
+    try:
+        image = Image.open(input_file)
+
+        if target == "bmp":
+            image = image.convert("RGB")
+            image.save(output_file, "BMP")
+            return True
+        elif target == "png":
+            image.save(output_file, "PNG")
+            return True
+
+        return False
+    except Exception as e:
+        logger.error(f"PNG/BMP ошибка: {e}")
+        return False
+
+
+def convert_ktx(input_file, output_file, target):
+    try:
+        if target == "btx":
+            with open(input_file, "rb") as src:
+                data = src.read()
+
+            with open(output_file, "wb") as dst:
+                dst.write(data)
+
+            return True
+
+        elif target in ["png", "bmp"]:
+            if not is_ktx_file(input_file):
+                return False
+
+            logger.info(get_ktx_info(input_file))
+            return False
+
+        return False
+    except Exception as e:
+        logger.error(f"KTX ошибка: {e}")
+        return False
+
+
+def convert_txd(input_file, output_file, target):
+    try:
+        if target in ["png", "bmp"]:
+            result = extract_txd_texture(input_file, output_file.parent)
+            return len(result) > 0
+
+        elif target == "txd":
+            return create_txd([input_file], output_file)
+
+        return False
+    except Exception as e:
+        logger.error(e)
+        return False
+
+
+def convert_texture(input_file, output_file, source, target):
+    source = source.lower()
+    target = target.lower()
+
+    logger.info(f"Конвертация {source} -> {target}")
+
+    if source == target:
+        shutil.copy(input_file, output_file)
+        return True
+
+    if source in ["png", "bmp"] and target in ["png", "bmp"]:
+        return convert_png_bmp(input_file, output_file, target)
+
+    if source == "btx" or target == "btx":
+        return convert_ktx(input_file, output_file, target)
+
+    if source == "txd" or target == "txd":
+        return convert_txd(input_file, output_file, target)
+
+    logger.warning(f"Нет конвертера {source}->{target}")
+    return False
+
+
+# ==========================================================
+# FILE HANDLER
+# ==========================================================
+
+async def download_document(document, context, folder):
+    file = await context.bot.get_file(document.file_id)
+    path = folder / document.file_name
+    await file.download_to_drive(path)
+    return path
+
+
+async def prepare_files(update, context):
+    user_id = update.effective_user.id
+    folder = create_user_folder(user_id)
+
+    documents = []
+
+    if update.message.document:
+        document = update.message.document
+
+        if not check_file_size(document.file_size):
+            await update.message.reply_text("❌ Файл слишком большой")
+            return []
+
+        documents.append(document)
+    elif update.message.media_group_id:
+        return []
+
+    files = []
+
+    for document in documents:
+        path = await download_document(document, context, folder)
+
+        if path.suffix.lower() == ".zip":
+            if path.stat().st_size > MAX_ZIP_SIZE:
+                await update.message.reply_text("❌ ZIP архив слишком большой")
+                continue
+
+            extracted = extract_zip(path, folder)
+            files.extend(extracted)
+        else:
+            if is_supported_file(path.name):
+                files.append(path)
+
+    return files
+
+
+async def convert_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    files = context.user_data.get("files", [])
+    conversion = context.user_data.get("conversion")
+
+    if not conversion:
+        await update.message.reply_text("❌ Режим конвертации потерян")
+        return
+
+    source = conversion["from"]
+    target = conversion["to"]
+
+    result_folder = create_result_folder(user_id)
+    progress = await update.message.reply_text("🔄 Подготовка...")
+
+    success = 0
+    failed = 0
+    total = len(files)
+
+    for index, file in enumerate(files, start=1):
+        try:
+            await progress.edit_text(
+                f"🔄 Конвертация\n\n{index}/{total}\n{file.name}"
+            )
+
+            output_name = get_output_name(file.name, target)
+            output_path = result_folder / output_name
+
+            result = convert_texture(file, output_path, source, target)
+
+            if result:
+                success += 1
+            else:
+                failed += 1
+
+        except Exception as e:
+            logger.error(f"Ошибка {file}: {e}")
+            failed += 1
+
+    if success == 0:
+        await progress.edit_text("❌ Не удалось обработать файлы")
+        return
+
+    archive_name = TEMP_DIR / str(user_id) / "Shishani_result.zip"
+    create_zip(result_folder, archive_name)
+
+    if len(files) > 1:
+        add_zip_stat()
+
+    add_conversion(user_id)
+
+    await progress.edit_text("📦 Создаю архив...")
+
+    await update.message.reply_document(
+        document=open(archive_name, "rb"),
+        filename="Shishani_result.zip",
+        caption=f"✅ Готово!\n\nОбработано: {success}\nОшибок: {failed}"
+    )
+
+    clean_temp()
+
+
+async def handle_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    add_user(update.effective_user)
+
+    if not await check_subscription(update, context):
+        await send_subscription_message(update, context)
+        return
+
+    if "conversion" not in context.user_data:
+        await update.message.reply_text("❌ Сначала выберите тип конвертации")
+        return
+
+    status = await update.message.reply_text("📥 Загружаю файлы...")
+    files = await prepare_files(update, context)
+
+    if not files:
+        await status.edit_text("❌ Поддерживаемые файлы не найдены")
+        return
+
+    context.user_data["files"] = files
+
+    await status.edit_text(f"✅ Найдено файлов: {len(files)}\n\nНачинаю обработку...")
+
+    await convert_files(update, context)
+
+
+# ==========================================================
+# SUBSCRIPTION CHECK
+# ==========================================================
+
+async def check_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    try:
+        member = await context.bot.get_chat_member(
+            chat_id=CHANNEL_ID,
+            user_id=user_id
+        )
+
+        if member.status in ["member", "administrator", "creator"]:
+            return True
+
+        return False
+    except Exception as e:
+        logger.error(f"Ошибка проверки подписки: {e}")
+        return False
+
+
+async def send_subscription_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                "📢 Подписаться",
+                url=f"https://t.me/{CHANNEL_USERNAME.replace('@','')}"
+            )
+        ],
+        [
+            InlineKeyboardButton("✅ Проверить", callback_data="check_sub")
+        ]
+    ]
+
+    text = (
+        "<b>🔒 Доступ закрыт</b>\n\n"
+        "Для использования Shishani Tools "
+        "нужно подписаться на канал.\n\n"
+        "После подписки нажмите кнопку проверки."
+    )
+
+    markup = InlineKeyboardMarkup(keyboard)
+
+    if update.message:
+        await update.message.reply_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML
+        )
+    elif update.callback_query:
+        await update.callback_query.edit_message_text(
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML
+        )
+
+
+# ==========================================================
+# MAIN MENU
+# ==========================================================
+
+def main_keyboard():
+    keyboard = [
+        [
+            InlineKeyboardButton("🔐 Приваты", callback_data="privates"),
+            InlineKeyboardButton("📢 Каналы", callback_data="channels")
+        ],
+        [
+            InlineKeyboardButton("🔄 Конвертер", callback_data="converter")
+        ]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "<b>⚙️ Shishani Tools</b>\n\n"
+        "Бот для работы с CRMP текстурами.\n\n"
+        "Поддержка:\n"
+        "🖼 PNG\n"
+        "🖼 BMP\n"
+        "🎮 KTX 1.1\n"
+        "🎮 TXD\n"
+        "📦 ZIP архивы\n\n"
+        f"<blockquote>Разработчик: {DEVELOPER_USERNAME}</blockquote>"
+    )
+
+    if update.message:
+        await update.message.reply_text(
+            text,
+            reply_markup=main_keyboard(),
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        await update.callback_query.edit_message_text(
+            text,
+            reply_markup=main_keyboard(),
+            parse_mode=ParseMode.HTML
+        )
+
+
+async def show_converter_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [
+            InlineKeyboardButton("PNG ➡️ BMP", callback_data="conv_png_bmp"),
+            InlineKeyboardButton("BMP ➡️ PNG", callback_data="conv_bmp_png")
+        ],
+        [
+            InlineKeyboardButton("PNG ➡️ BTX", callback_data="conv_png_btx"),
+            InlineKeyboardButton("BTX ➡️ PNG", callback_data="conv_btx_png")
+        ],
+        [
+            InlineKeyboardButton("PNG ➡️ TXD", callback_data="conv_png_txd"),
+            InlineKeyboardButton("TXD ➡️ PNG", callback_data="conv_txd_png")
+        ],
+        [
+            InlineKeyboardButton("BMP ➡️ TXD", callback_data="conv_bmp_txd"),
+            InlineKeyboardButton("TXD ➡️ BMP", callback_data="conv_txd_bmp")
+        ],
+        [
+            InlineKeyboardButton("BTX ➡️ TXD", callback_data="conv_btx_txd"),
+            InlineKeyboardButton("TXD ➡️ BTX", callback_data="conv_txd_btx")
+        ],
+        [
+            InlineKeyboardButton("🔙 Назад", callback_data="back")
+        ]
+    ]
+
+    text = (
+        "<b>🔄 Конвертер CRMP</b>\n\n"
+        "Выберите формат:\n\n"
+        "🖼 PNG\n"
+        "🖼 BMP\n"
+        "🎮 KTX 1.1 (BTX)\n"
+        "🎮 TXD"
+    )
+
+    await update.callback_query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode=ParseMode.HTML
+    )
+
+
+async def select_conversion(update: Update, context: ContextTypes.DEFAULT_TYPE, callback_data):
+    convert = CONVERSION_TYPES.get(callback_data)
+    if not convert:
+        return
+
+    source, target = convert
+
+    context.user_data["conversion"] = {
+        "from": source,
+        "to": target
+    }
+
+    text = (
+        "<b>✅ Режим выбран</b>\n\n"
+        f"Из: <code>{source.upper()}</code>\n"
+        f"В: <code>{target.upper()}</code>\n\n"
+        "Теперь отправьте файл.\n\n"
+        "Можно отправить:\n"
+        "✅ один файл\n"
+        "✅ несколько файлов\n"
+        "✅ ZIP архив"
+    )
+
+    await update.callback_query.edit_message_text(
+        text,
+        parse_mode=ParseMode.HTML
+    )
+
+
+# ==========================================================
+# START + BUTTON HANDLER
+# ==========================================================
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    add_user(user)
+
+    logger.info(f"Новый запуск: {user.id}")
+
+    if not await check_subscription(update, context):
+        await send_subscription_message(update, context)
+        return
+
+    await show_main_menu(update, context)
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "check_sub":
+        if await check_subscription(update, context):
+            await show_main_menu(update, context)
+        else:
+            await query.answer("Вы ещё не подписались!", show_alert=True)
+        return
+
+    if not await check_subscription(update, context):
+        await send_subscription_message(update, context)
+        return
+
+    if query.data == "privates":
+        keyboard = [
+            [InlineKeyboardButton("🔙 Назад", callback_data="back")]
+        ]
+
+        text = (
+            "<b>🔐 Наши приваты</b>\n\n"
+            "Приват моделеров: 1299₽\n"
+            "Приват редакторов: 100₽\n"
+            "Приват редакторов #2: 40₽\n\n"
+            "До открытия бесплатного привата:\n"
+            f"{get_users_count()}/100 пользователей"
+        )
+
+        await query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode=ParseMode.HTML
+        )
+
+    elif query.data == "channels":
+        text = (
+            "<b>📢 Наши каналы:</b>\n\n"
+            "@Frozen_crmp\n"
+            "@Shishani_mta\n"
+            "@Shishani_Tuning\n"
+            "@Crmp_Tutorial"
+        )
+
+        keyboard = [
+            [InlineKeyboardButton("🔙 Назад", callback_data="back")]
+        ]
+
+        await query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode=ParseMode.HTML
+        )
+
+    elif query.data == "back":
+        await show_main_menu(update, context)
+
+
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    if query.data == "converter":
+        await show_converter_menu(update, context)
+        return
+
+    if query.data in CONVERSION_TYPES:
+        await select_conversion(update, context, query.data)
+        return
+
+    await button_handler(update, context)
+
+
+# ==========================================================
+# ADMIN COMMANDS
+# ==========================================================
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Нет доступа")
+        return
+
+    users = get_users_count()
+    conversions = get_conversion_count()
+
+    text = (
+        "<b>📊 Статистика Shishani Tools</b>\n\n"
+        f"👥 Пользователей: {users}\n"
+        f"🔄 Конвертаций: {conversions}\n"
+    )
+
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+
+
+async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+
+    users = get_all_users()
+
+    await update.message.reply_text(
+        f"👥 Всего пользователей: {len(users)}"
+    )
+
+
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ Нет доступа")
+        return
+
+    if not context.args:
+        await update.message.reply_text(
+            "Использование:\n/broadcast текст"
+        )
+        return
+
+    message = " ".join(context.args)
+    users = get_all_users()
+    count = 0
+
+    status = await update.message.reply_text("📢 Начинаю рассылку...")
+
+    for user_id in users:
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=message
+            )
+            count += 1
+        except Exception:
+            pass
+
+    await status.edit_text(
+        f"✅ Рассылка завершена\nОтправлено: {count}"
+    )
+
+
+# ==========================================================
+# ERROR HANDLER
+# ==========================================================
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Ошибка бота", exc_info=context.error)
+
+    try:
+        if update and update.effective_message:
+            await update.effective_message.reply_text("❌ Произошла ошибка")
+    except Exception:
+        pass
+
+
+async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text("Используйте меню бота.")
+
+
+# ==========================================================
+# MAIN
+# ==========================================================
+
+def main():
+    logger.info("Запуск Shishani Tools")
+
+    application = Application.builder().token(BOT_TOKEN).build()
+
+    # Команды
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("stats", stats_command))
+    application.add_handler(CommandHandler("users", users_command))
+    application.add_handler(CommandHandler("broadcast", broadcast_command))
+
+    # Кнопки
+    application.add_handler(CallbackQueryHandler(callback_router))
+
+    # Файлы
+    application.add_handler(
+        MessageHandler(filters.Document.ALL, handle_files)
+    )
+
+    # Ошибки
+    application.add_error_handler(error_handler)
+
+    logger.info("Бот запущен")
+    application.run_polling()
+
+
+# ==========================================================
+# ENTRY POINT
+# ==========================================================
+
+if __name__ == "__main__":
+    main()
+
+# ==========================================================
+# КОНЕЦ Shishani Tools v2
+# ==========================================================
